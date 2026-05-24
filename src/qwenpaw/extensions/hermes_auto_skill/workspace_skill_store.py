@@ -410,6 +410,34 @@ def is_workspace_builtin(workspace_dir: Path, skill_name: str) -> bool:
     return manifest_entry_source(workspace_dir, skill_name) == "builtin"
 
 
+def _category_from_skill_entry(
+    entry: dict[str, Any] | None,
+    post: dict[str, Any] | None,
+) -> str | None:
+    """Resolve category: frontmatter metadata.hermes.category, manifest, then tags."""
+    if isinstance(entry, dict):
+        manifest_cat = entry.get("category")
+        if isinstance(manifest_cat, str) and manifest_cat.strip():
+            return manifest_cat.strip()
+
+    if isinstance(post, dict):
+        metadata = post.get("metadata")
+        if isinstance(metadata, dict):
+            hermes_meta = metadata.get("hermes")
+            if isinstance(hermes_meta, dict):
+                fm_cat = hermes_meta.get("category")
+                if isinstance(fm_cat, str) and fm_cat.strip():
+                    return fm_cat.strip()
+
+    if isinstance(entry, dict):
+        tags = entry.get("tags")
+        if isinstance(tags, list):
+            for tag in tags:
+                if isinstance(tag, str) and tag.strip():
+                    return tag.strip()
+    return None
+
+
 def list_skill_summaries(workspace_dir: Path) -> list[dict[str, Any]]:
     """Rows compatible with prior ``skills_list`` output."""
     data = read_manifest_unlocked(manifest_path(workspace_dir))
@@ -419,21 +447,27 @@ def list_skill_summaries(workspace_dir: Path) -> list[dict[str, Any]]:
         skill_dir = skill_root / skill_name
         source = entry.get("source", "workspace") if isinstance(entry, dict) else "workspace"
         description = ""
+        post: dict[str, Any] = {}
         md_path = skill_dir / "SKILL.md"
         if md_path.is_file():
             try:
                 content = read_text_file_with_encoding_fallback(md_path)
-                post = frontmatter.loads(content)
+                post = dict(frontmatter.loads(content))
                 description = str(post.get("description", "") or "")
             except Exception:  # noqa: BLE001
                 pass
-        rows.append(
-            {
-                "name": skill_name,
-                "description": description[:1024],
-                "source": source,
-            },
+        row: dict[str, Any] = {
+            "name": skill_name,
+            "description": description[:1024],
+            "source": source,
+        }
+        category = _category_from_skill_entry(
+            entry if isinstance(entry, dict) else None,
+            post,
         )
+        if category:
+            row["category"] = category
+        rows.append(row)
     return rows
 
 
@@ -451,6 +485,7 @@ def create_workspace_skill(
     *,
     enable: bool = True,
     config: dict[str, Any] | None = None,
+    category: str | None = None,
 ) -> str | None:
     _validate_skill_content(content)
     skill_name = normalize_skill_dir_name(name)
@@ -493,6 +528,8 @@ def create_workspace_skill(
             "requirements": metadata["requirements"],
             "updated_at": metadata["updated_at"],
         }
+        if category and str(category).strip():
+            payload["skills"][skill_name]["category"] = str(category).strip()
 
     mutate_manifest(workspace_dir, _update)
     return skill_name

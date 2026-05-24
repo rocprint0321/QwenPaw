@@ -35,9 +35,10 @@ from .utils import build_env_context
 from ..channels.schema import DEFAULT_CHANNEL
 from ...extensions.hermes_auto_skill import bootstrap as _hermes_bootstrap  # noqa: F401 - side-effect patch
 from ...extensions.hermes_auto_skill.runner_hook import (
-    schedule_skill_auto_evolution_after_turn,
+    stash_skill_evolution_turn,
 )
 from ...agents.react_agent import QwenPawAgent
+from ...agents.tool_guard_mixin import TOOL_GUARD_APPROVAL_STREAM_CONVERTERS
 from ...exceptions import convert_model_exception
 from ...agents.utils.file_handling import (
     read_text_file_with_encoding_fallback,
@@ -83,6 +84,7 @@ class AgentRunner(Runner):
         task_tracker: Any | None = None,
     ) -> None:
         super().__init__()
+        self.out_type_converters = TOOL_GUARD_APPROVAL_STREAM_CONVERTERS
         self.framework_type = "agentscope"
         self.agent_id = agent_id  # Store agent_id for config loading
         self.workspace_dir = (
@@ -658,11 +660,14 @@ class AgentRunner(Runner):
                 ):
                     yield msg, last
             
-            await schedule_skill_auto_evolution_after_turn(
-                self,
-                agent,
-                agent_config,
-            )
+            if mission_info is None and not approval_consumed:
+                await stash_skill_evolution_turn(
+                    self,
+                    agent,
+                    agent_config,
+                    session_id=session_id,
+                    user_id=user_id,
+                )
 
         except asyncio.CancelledError as exc:
             logger.info(f"query_handler: {session_id} cancelled!")

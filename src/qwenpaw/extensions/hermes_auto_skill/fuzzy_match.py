@@ -388,3 +388,79 @@ def _map_normalized_positions(
         original_matches.append((orig_start, min(orig_end, len(original))))
 
     return original_matches
+
+
+def find_closest_lines(
+    old_string: str,
+    content: str,
+    context_lines: int = 2,
+    max_results: int = 3,
+) -> str:
+    """Find lines in content most similar to old_string for "did you mean?" feedback."""
+    if not old_string or not content:
+        return ""
+
+    old_lines = old_string.splitlines()
+    content_lines = content.splitlines()
+
+    if not old_lines or not content_lines:
+        return ""
+
+    anchor = old_lines[0].strip()
+    if not anchor:
+        candidates = [line.strip() for line in old_lines if line.strip()]
+        if not candidates:
+            return ""
+        anchor = candidates[0]
+
+    scored = []
+    for i, line in enumerate(content_lines):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        ratio = SequenceMatcher(None, anchor, stripped).ratio()
+        if ratio > 0.3:
+            scored.append((ratio, i))
+
+    if not scored:
+        return ""
+
+    scored.sort(key=lambda x: -x[0])
+    top = scored[:max_results]
+
+    parts = []
+    seen_ranges: set[tuple[int, int]] = set()
+    for _, line_idx in top:
+        start = max(0, line_idx - context_lines)
+        end = min(len(content_lines), line_idx + len(old_lines) + context_lines)
+        key = (start, end)
+        if key in seen_ranges:
+            continue
+        seen_ranges.add(key)
+        snippet = "\n".join(
+            f"{start + j + 1:4d}| {content_lines[start + j]}"
+            for j in range(end - start)
+        )
+        parts.append(snippet)
+
+    if not parts:
+        return ""
+
+    return "\n---\n".join(parts)
+
+
+def format_no_match_hint(
+    error: Optional[str],
+    match_count: int,
+    old_string: str,
+    content: str,
+) -> str:
+    """Return a 'Did you mean...' snippet for plain no-match patch errors."""
+    if match_count != 0:
+        return ""
+    if not error or not error.startswith("Could not find"):
+        return ""
+    hint = find_closest_lines(old_string, content)
+    if not hint:
+        return ""
+    return "\n\nDid you mean one of these sections?\n" + hint

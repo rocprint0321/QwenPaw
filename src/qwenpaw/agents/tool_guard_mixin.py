@@ -42,6 +42,63 @@ class _GuardAction:
         self.guard_result = guard_result
 
 
+TOOL_GUARD_APPROVAL_BLOCK_TYPE = "tool_guard_approval"
+
+
+def _stream_tool_guard_approval_block(
+    element: dict[str, Any],
+    message: Any,
+    last: bool,
+    tool_start: bool,
+    metadata: dict[str, Any] | None,
+    usage: Any,
+):
+    """Map a tool-guard approval content block to runtime stream events."""
+    del message, last, tool_start
+    from agentscope_runtime.adapters.utils import _update_obj_attrs
+    from agentscope_runtime.engine.schemas.agent_schemas import (
+        Message,
+        MessageType,
+        Content,
+        TextContent,
+    )
+
+    text = str(element.get("text") or "")
+    approval_msg = _update_obj_attrs(
+        Message(
+            type=MessageType.MESSAGE,
+            role="assistant",
+            content=[],
+        ),
+        metadata=metadata,
+        usage=usage,
+    )
+    yield approval_msg.in_progress()
+
+    text_content = TextContent(delta=False, text=text)
+    added = approval_msg.add_content(new_content=text_content)
+    if added is not None:
+        yield added
+    yield approval_msg.completed()
+
+    card_approval_msg = Message(
+        type=TOOL_GUARD_APPROVAL_BLOCK_TYPE, 
+        role="assistant",
+        content=[],
+    )
+    yield card_approval_msg.in_progress()
+    card_text_content = TextContent(delta=False, text=f'test {TOOL_GUARD_APPROVAL_BLOCK_TYPE}')
+    card_added = card_approval_msg.add_content(new_content=card_text_content)
+    if card_added is not None:
+        yield card_added
+    yield card_approval_msg.completed()
+
+
+TOOL_GUARD_APPROVAL_STREAM_CONVERTERS = {
+    TOOL_GUARD_APPROVAL_BLOCK_TYPE: _stream_tool_guard_approval_block,
+}
+
+
 class ToolGuardMixin:
     """Mixin that adds tool-guard interception to a ReActAgent.
 
@@ -838,15 +895,25 @@ class ToolGuardMixin:
                     e,
                 )
 
-        return await self._emit_assistant_msg(
+        content_text = (
             "⏳ Waiting for approval / 等待审批\n\n"
             f"- Tool / 工具: `{tool_name}`\n"
             f"- Triggered by / 触发来源: `{trigger_label}`\n"
             f"- Parameters / 参数:\n"
             f"```json\n{params_text}\n```\n\n"
-            f"{settings_hint}\n\n"
-            "Type `/approve` to approve, "
-            "or send any message to deny.\n"
-            "输入 `/approve` 批准执行，"
-            f"或发送任意消息拒绝。{remediation_hint}",
+            f"{settings_hint}{remediation_hint}"
         )
+
+        msg = Msg(
+            self.name,
+            [
+                {
+                    "type": TOOL_GUARD_APPROVAL_BLOCK_TYPE,
+                    "text": content_text,
+                },
+            ],
+            "assistant",
+        )
+        await self.print(msg, True)
+        await self.memory.add(msg)
+        return msg

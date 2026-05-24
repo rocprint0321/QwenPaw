@@ -6,8 +6,11 @@
 These operate on the current agent workspace ``skills/`` directory and
 ``skill.json`` manifest. Persistence logic lives in
 ``workspace_skill_store`` (no dependency on :class:`~qwenpaw.agents.skills_manager.SkillService`).
-Tool JSON schemas are derived from signatures and docstrings (AgentScope), like
-other QwenPaw tools.
+Skill tools use explicit JSON schemas (``SKILLS_LIST_JSON_SCHEMA``,
+``SKILL_VIEW_JSON_SCHEMA``, ``SKILL_MANAGE_JSON_SCHEMA``) aligned with Hermes
+Agent so optional string fields are not advertised with ``default: null`` /
+``anyOf`` (AgentScope auto-schema from ``str | None`` encourages models to
+emit explicit null).
 """
 
 import json
@@ -23,7 +26,7 @@ import yaml
 from agentscope.message import TextBlock
 from agentscope.tool import ToolResponse
 
-from .fuzzy_match import fuzzy_find_and_replace
+from .fuzzy_match import format_no_match_hint, fuzzy_find_and_replace
 from .skills_guard import SkillScanBlocked
 from .workspace_skill_store import (
     create_workspace_skill,
@@ -221,30 +224,139 @@ def _is_builtin_skill(ws: Path, name: str) -> bool:
     return is_workspace_builtin(ws, name)
 
 
+def _parse_frontmatter_dict(content: str) -> dict[str, Any]:
+    if not content.strip().startswith("---"):
+        return {}
+    end_match = re.search(r"\n---\s*\n", content[3:])
+    if not end_match:
+        return {}
+    yaml_content = content[3 : end_match.start() + 3]
+    try:
+        parsed = yaml.safe_load(yaml_content)
+    except yaml.YAMLError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _parse_tags(tags_value: Any) -> list[str]:
+    if not tags_value:
+        return []
+    if isinstance(tags_value, list):
+        return [str(t).strip() for t in tags_value if t]
+    tags_value = str(tags_value).strip()
+    if tags_value.startswith("[") and tags_value.endswith("]"):
+        tags_value = tags_value[1:-1]
+    return [
+        t.strip().strip("\"'")
+        for t in tags_value.split(",")
+        if t.strip()
+    ]
+
+
+def _collect_linked_files(skill_dir: Path) -> dict[str, list[str]]:
+    linked: dict[str, list[str]] = {}
+    references_dir = skill_dir / "references"
+    if references_dir.exists():
+        linked["references"] = sorted(
+            str(f.relative_to(skill_dir))
+            for f in references_dir.glob("*.md")
+        )
+
+    templates_dir = skill_dir / "templates"
+    if templates_dir.exists():
+        template_files: list[str] = []
+        for ext in ("*.md", "*.py", "*.yaml", "*.yml", "*.json", "*.tex", "*.sh"):
+            template_files.extend(
+                str(f.relative_to(skill_dir)) for f in templates_dir.rglob(ext)
+            )
+        if template_files:
+            linked["templates"] = sorted(set(template_files))
+
+    assets_dir = skill_dir / "assets"
+    if assets_dir.exists():
+        asset_files = sorted(
+            str(f.relative_to(skill_dir))
+            for f in assets_dir.rglob("*")
+            if f.is_file()
+        )
+        if asset_files:
+            linked["assets"] = asset_files
+
+    scripts_dir = skill_dir / "scripts"
+    if scripts_dir.exists():
+        script_files: list[str] = []
+        for ext in ("*.py", "*.sh", "*.bash", "*.js", "*.ts", "*.rb"):
+            script_files.extend(
+                str(f.relative_to(skill_dir)) for f in scripts_dir.glob(ext)
+            )
+        if script_files:
+            linked["scripts"] = sorted(set(script_files))
+
+    return linked
+
+
+def _group_available_files(skill_dir: Path) -> dict[str, list[str]]:
+    available: dict[str, list[str]] = {
+        "references": [],
+        "templates": [],
+        "assets": [],
+        "scripts": [],
+        "other": [],
+    }
+    for found in skill_dir.rglob("*"):
+        if not found.is_file() or found.name == "SKILL.md":
+            continue
+        rel = str(found.relative_to(skill_dir))
+        if rel.startswith("references/"):
+            available["references"].append(rel)
+        elif rel.startswith("templates/"):
+            available["templates"].append(rel)
+        elif rel.startswith("assets/"):
+            available["assets"].append(rel)
+        elif rel.startswith("scripts/"):
+            available["scripts"].append(rel)
+        elif found.suffix in {
+            ".md",
+            ".py",
+            ".yaml",
+            ".yml",
+            ".json",
+            ".tex",
+            ".sh",
+        }:
+            available["other"].append(rel)
+    return {k: v for k, v in available.items() if v}
+
+
 async def skills_list(category: str | None = None) -> ToolResponse:
-    """List available skills (name, description, source). Use skill_view(name) for full SKILL.md.
+    """List available workspace skills (progressive disclosure tier 1 — minimal metadata).
+
+    Returns name, description, category, and source. Use skill_view(name) to load
+    full content. Use skill_manage to create or update skills.
 
     Args:
         category (`str`, optional):
-            Optional filter string matched against skill names (substring, case-insensitive).
+            Optional category filter to narrow results (exact match). Omit to
+            list all skills in this workspace.
     """
     try:
         ws = _workspace_dir()
         rows: list[dict[str, Any]] = list_skill_summaries(ws)
         if category and str(category).strip():
-            cat = str(category).strip().lower()
-            rows = [
-                r
-                for r in rows
-                if cat in (r.get("name") or "").lower()
-            ]
-        rows.sort(key=lambda r: (r.get("name") or "").lower())
+            cat = str(category).strip()
+            rows = [r for r in rows if r.get("category") == cat]
+        rows.sort(key=lambda r: (r.get("category") or "", r.get("name") or ""))
+        categories = sorted({r.get("category") for r in rows if r.get("category")})
         return _json_tool_response(
             {
                 "success": True,
                 "skills": rows,
+                "categories": categories,
                 "count": len(rows),
-                "hint": "Use skill_view(name) for full SKILL.md; skill_manage to edit.",
+                "hint": (
+                    "Use skill_view(name) for full SKILL.md, linked files, and tags; "
+                    "skill_manage to edit."
+                ),
             },
         )
     except Exception as exc:
@@ -256,16 +368,22 @@ async def skill_view(
     name: str,
     file_path: str | None = None,
 ) -> ToolResponse:
-    """Load a skill's main instructions (SKILL.md) or a supporting file under that skill.
+    """Load skill instructions, workflows, scripts, and templates from this workspace.
 
-    Supporting files live under references/, templates/, scripts/, or assets/.
+    Skills allow loading information about specific tasks and workflows, as well
+    as scripts and templates. The first call (no file_path) returns SKILL.md
+    content plus a linked_files dict listing references/, templates/, scripts/,
+    and assets/, along with tags and related_skills. Call again with file_path
+    to load a linked file on demand.
 
     Args:
         name (`str`):
-            Skill name; use skills_list to discover names.
+            The skill name (use skills_list to see available skills). Must exist
+            under this workspace's skills/ directory.
         file_path (`str`, optional):
-            Relative path within the skill, e.g. references/api.md or templates/x.yaml.
-            Omit to read SKILL.md.
+            Path to a linked file within the skill, e.g. references/api.md,
+            templates/config.yaml, or scripts/validate.py. Omit to get the main
+            SKILL.md content.
     """
     try:
         err = _validate_skill_name(name or "")
@@ -287,20 +405,50 @@ async def skill_view(
             )
         if not file_path:
             text = read_text_file_with_encoding_fallback(skill_md)
-            return _json_tool_response(
-                {
-                    "success": True,
-                    "name": skill_key,
-                    "skill_md": str(skill_md),
-                    "content": text,
-                },
+            frontmatter = _parse_frontmatter_dict(text)
+            metadata = frontmatter.get("metadata")
+            hermes_meta: dict[str, Any] = {}
+            if isinstance(metadata, dict):
+                hermes_meta = metadata.get("hermes") or {}
+                if not isinstance(hermes_meta, dict):
+                    hermes_meta = {}
+            tags = _parse_tags(
+                hermes_meta.get("tags") or frontmatter.get("tags", ""),
             )
+            related_skills = _parse_tags(
+                hermes_meta.get("related_skills")
+                or frontmatter.get("related_skills", ""),
+            )
+            linked_files = _collect_linked_files(root)
+            result: dict[str, Any] = {
+                "success": True,
+                "name": skill_key,
+                "description": str(frontmatter.get("description", "") or ""),
+                "tags": tags,
+                "related_skills": related_skills,
+                "content": text,
+                "skill_md": str(skill_md),
+                "path": str(skill_md.relative_to(ws)),
+            }
+            if linked_files:
+                result["linked_files"] = linked_files
+                result["usage_hint"] = (
+                    "To view linked files, call skill_view(name, file_path) where "
+                    "file_path is e.g. 'references/api.md' or 'assets/config.yaml'"
+                )
+            return _json_tool_response(result)
         target, perr = _resolve_under_skill(root, file_path)
         if perr or target is None:
             return _json_tool_response({"success": False, "error": perr or "path error"})
         if not target.is_file():
+            available_files = _group_available_files(root)
             return _json_tool_response(
-                {"success": False, "error": f"File not found: {file_path}"},
+                {
+                    "success": False,
+                    "error": f"File '{file_path}' not found in skill '{skill_key}'.",
+                    "available_files": available_files if available_files else None,
+                    "hint": "Use one of the available file paths listed above",
+                },
             )
         raw = target.read_bytes()
         if len(raw) > _MAX_SUPPORTING_FILE_BYTES:
@@ -316,7 +464,9 @@ async def skill_view(
                 "success": True,
                 "name": skill_key,
                 "file_path": file_path,
+                "file": file_path,
                 "content": text,
+                "file_type": target.suffix,
             },
         )
     except Exception as exc:
@@ -355,6 +505,7 @@ def _skill_manage_create(
         skill_key,
         content,
         enable=True,
+        category=str(category).strip() if category and str(category).strip() else None,
     )
     if not created:
         return {
@@ -453,9 +604,14 @@ def _skill_manage_patch(
     )
     if match_error:
         preview = text[:500] + ("..." if len(text) > 500 else "")
+        err_msg = match_error
+        try:
+            err_msg += format_no_match_hint(match_error, match_count, old_string, text)
+        except Exception:
+            pass
         out: dict[str, Any] = {
             "success": False,
-            "error": match_error,
+            "error": err_msg,
             "file_preview": preview,
         }
         return out
@@ -591,17 +747,11 @@ def _skill_manage_remove_file(
         return {"success": False, "error": res_err or "path"}
 
     if not target.is_file():
-        available = []
-        for subdir in sorted(_ALLOWED_SUBDIRS):
-            sub = root / subdir
-            if sub.exists():
-                for found in sub.rglob("*"):
-                    if found.is_file():
-                        available.append(str(found.relative_to(root)))
+        available_files = _group_available_files(root)
         return {
             "success": False,
             "error": f"File '{file_path}' not found in skill '{skill_key}'.",
-            "available_files": available if available else None,
+            "available_files": available_files if available_files else None,
         }
 
     target.unlink()
@@ -621,6 +771,287 @@ def _mark_mutation() -> None:
     skill_workspace_mutation_occurred.set(True)
 
 
+def _skill_manage_delete(
+    ws: Path,
+    skill_key: str,
+    absorbed_into: str | None,
+) -> dict[str, Any]:
+    if _is_builtin_skill(ws, skill_key):
+        return {"success": False, "error": "Cannot delete builtin skills."}
+
+    if not _workspace_skill_dir(ws, skill_key):
+        return {"success": False, "error": f"Skill '{skill_key}' not found."}
+
+    if absorbed_into is not None and isinstance(absorbed_into, str) and absorbed_into.strip():
+        target_name = absorbed_into.strip()
+        if target_name == skill_key:
+            return {
+                "success": False,
+                "error": (
+                    f"absorbed_into='{target_name}' cannot equal "
+                    "the skill being deleted."
+                ),
+            }
+        try:
+            target_key = normalize_skill_dir_name(target_name)
+        except ValueError as exc:
+            return {"success": False, "error": str(exc)}
+        if not _workspace_skill_dir(ws, target_key):
+            return {
+                "success": False,
+                "error": (
+                    f"absorbed_into='{target_name}' does not exist. "
+                    "Create or patch the umbrella skill first, then retry the delete."
+                ),
+            }
+
+    disable_workspace_skill(ws, skill_key)
+    ok = delete_workspace_skill(ws, skill_key)
+    if not ok:
+        return {
+            "success": False,
+            "error": (
+                f"Could not delete '{skill_key}' "
+                "(missing or still enabled)."
+            ),
+        }
+
+    message = f"Skill '{skill_key}' deleted."
+    if absorbed_into is not None and isinstance(absorbed_into, str) and absorbed_into.strip():
+        message += f" Content absorbed into '{absorbed_into.strip()}'."
+    return {"success": True, "message": message}
+
+
+# OpenAI-style schemas without ``anyOf``/``default: null`` on optional strings.
+# Vendored from Hermes Agent ``tools/skills_tool.py`` (SKILLS_LIST_SCHEMA,
+# SKILL_VIEW_SCHEMA), adapted for workspace-only skills and AgentScope format.
+SKILLS_LIST_JSON_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "skills_list",
+        "description": (
+            "List available workspace skills (name + description + category + "
+            "source). Use skill_view(name) to load full content."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "category": {
+                    "type": "string",
+                    "description": (
+                        "Optional category filter to narrow results "
+                        "(exact match). Omit to list all skills."
+                    ),
+                },
+            },
+            "required": [],
+        },
+    },
+}
+
+SKILL_VIEW_JSON_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "skill_view",
+        "description": (
+            "Skills allow for loading information about specific tasks and "
+            "workflows, as well as scripts and templates. Load a workspace "
+            "skill's full content or access its linked files (references, "
+            "templates, scripts, assets). First call returns SKILL.md content "
+            "plus a 'linked_files' dict showing available "
+            "references/templates/scripts/assets. To access those, call again "
+            "with file_path parameter."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": (
+                        "The skill name (use skills_list to see available "
+                        "skills). Must exist under this workspace's skills/ "
+                        "directory."
+                    ),
+                },
+                "file_path": {
+                    "type": "string",
+                    "description": (
+                        "OPTIONAL: Path to a linked file within the skill "
+                        "(e.g., 'references/api.md', 'templates/config.yaml', "
+                        "'scripts/validate.py'). Omit to get the main "
+                        "SKILL.md content."
+                    ),
+                },
+            },
+            "required": ["name"],
+        },
+    },
+}
+
+SKILL_MANAGE_JSON_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "skill_manage",
+        "description": (
+            "Manage workspace skills (create, update, delete). Skills are "
+            "procedural memory — reusable approaches for recurring task types. "
+            "New skills go to this workspace's skills/ directory (flat layout: "
+            "skills/<name>/SKILL.md, tracked in skill.json).\n\n"
+            "Actions: create (full SKILL.md + optional category), "
+            "patch (old_string/new_string — preferred for fixes), "
+            "edit (full SKILL.md rewrite — major overhauls only), "
+            "delete, write_file, remove_file.\n\n"
+            "For create and edit you MUST pass the full SKILL.md text in the "
+            "``content`` parameter (YAML frontmatter + markdown body). Do not "
+            "put SKILL.md only in assistant text — it must be in ``content``.\n\n"
+            "On delete, pass absorbed_into when merging this skill's content "
+            "into another skill, or absorbed_into=\"\" when you're pruning it "
+            "with no forwarding target. This lets downstream consumers "
+            "(cron jobs that reference the old skill name, etc.) tell "
+            "consolidation from pruning without guessing. The umbrella skill "
+            "named in absorbed_into must already exist — create/patch the "
+            "umbrella first, then delete.\n\n"
+            "Create when: complex task succeeded (5+ calls), errors overcome, "
+            "user-corrected approach worked, non-trivial workflow discovered, "
+            "or user asks you to remember a procedure.\n"
+            "Update when: instructions stale/wrong, OS-specific failures, "
+            "missing steps or pitfalls found during use. "
+            "If you used a skill and hit issues not covered by it, patch it "
+            "immediately.\n\n"
+            "After difficult/iterative tasks, offer to save as a skill. "
+            "Skip for simple one-offs. Confirm with user before "
+            "creating/deleting.\n\n"
+            "Good skills: trigger conditions, numbered steps with exact "
+            "commands, pitfalls section, verification steps. Use skill_view() "
+            "to see format examples.\n\n"
+            "Builtin skills (source=builtin in skill.json) are protected — "
+            "skill_manage cannot patch, edit, delete, or add/remove files for "
+            "them. Create workspace-local skills instead."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "create",
+                        "patch",
+                        "edit",
+                        "delete",
+                        "write_file",
+                        "remove_file",
+                    ],
+                    "description": "The action to perform.",
+                },
+                "name": {
+                    "type": "string",
+                    "description": (
+                        "Skill name (lowercase, hyphens/underscores/dots, "
+                        "max 64 chars). Must match an existing skill for "
+                        "patch, edit, delete, write_file, and remove_file."
+                    ),
+                },
+                "content": {
+                    "type": "string",
+                    "description": (
+                        "Full SKILL.md content (YAML frontmatter + markdown "
+                        "body). Required for 'create' and 'edit'. For 'edit', "
+                        "read the skill first with skill_view() and provide "
+                        "the complete updated text."
+                    ),
+                },
+                "old_string": {
+                    "type": "string",
+                    "description": (
+                        "Text to find in the file (required for 'patch'). Must "
+                        "be unique unless replace_all=true. Include enough "
+                        "surrounding context to ensure uniqueness. Uses "
+                        "multi-strategy fuzzy matching."
+                    ),
+                },
+                "new_string": {
+                    "type": "string",
+                    "description": (
+                        "Replacement text (required for 'patch'). Can be empty "
+                        "string to delete the matched text."
+                    ),
+                },
+                "replace_all": {
+                    "type": "boolean",
+                    "description": (
+                        "For 'patch': replace all occurrences instead of "
+                        "requiring a unique match (default: false)."
+                    ),
+                },
+                "category": {
+                    "type": "string",
+                    "description": (
+                        "Optional category/domain for organizing the skill "
+                        "(e.g., 'devops', 'data-science', 'mlops'). Stored as "
+                        "metadata in skill.json; directory layout stays flat "
+                        "at skills/<name>/. Only used with 'create'."
+                    ),
+                },
+                "file_path": {
+                    "type": "string",
+                    "description": (
+                        "Path to a supporting file within the skill directory. "
+                        "For 'write_file'/'remove_file': required, must be "
+                        "under references/, templates/, scripts/, or assets/. "
+                        "For 'patch': optional, defaults to SKILL.md if omitted."
+                    ),
+                },
+                "file_content": {
+                    "type": "string",
+                    "description": (
+                        "Content for the file. Required for 'write_file'."
+                    ),
+                },
+                "absorbed_into": {
+                    "type": "string",
+                    "description": (
+                        "For 'delete' only — declares intent so downstream "
+                        "consumers can tell consolidation from pruning without "
+                        "guessing. Pass the umbrella skill name when this "
+                        "skill's content was merged into another (the target "
+                        "must already exist). Pass an empty string when the "
+                        "skill is truly stale and being pruned with no "
+                        "forwarding target. Omitting the arg on delete is "
+                        "supported for backward compatibility but downstream "
+                        "tooling (e.g. cron-job skill reference rewriting) will "
+                        "have to guess at intent."
+                    ),
+                },
+            },
+            "required": ["action", "name"],
+        },
+    },
+}
+
+
+def _optional_skill_text(value: str | None) -> str | None:
+    """Treat None, empty, and whitespace-only strings as missing."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _normalize_patch_new_string(value: str | None) -> str | None:
+    """Preserve explicit empty string (delete matched text); only None is missing."""
+    if value is None:
+        return None
+    return str(value)
+
+
+def _normalize_absorbed_into(value: str | None) -> str | None:
+    """None = omitted; '' = explicit prune; non-empty = consolidation target."""
+    if value is None:
+        return None
+    stripped = str(value).strip()
+    return stripped if stripped else ""
+
+
 async def skill_manage(
     action: Literal[
         "create",
@@ -638,44 +1069,77 @@ async def skill_manage(
     old_string: str | None = None,
     new_string: str | None = None,
     replace_all: bool = False,
+    absorbed_into: str | None = None,
 ) -> ToolResponse:
-    """Manage workspace skills (procedural memory): create, patch, edit, delete, or files.
+    """Manage workspace skills (create, update, delete). Skills are procedural memory.
 
-    Skills are stored under this workspace's skills/ directory and skill.json manifest.
-    Actions: create (full SKILL.md + optional category); patch (old_string/new_string,
-    preferred for small fixes); edit (full SKILL.md replacement for major changes);
-    delete; write_file; remove_file under references/, templates/, scripts/, or assets/.
+    New skills go to this workspace's skills/ directory (flat layout:
+    skills/<name>/SKILL.md, tracked in skill.json).
 
-    Prefer creating or patching after non-trivial successes; confirm with the user before
-    create/delete. For edit, read the skill with skill_view first and send the full updated
-    SKILL.md as content.
+    Actions: create (full SKILL.md + optional category), patch
+    (old_string/new_string — preferred for fixes), edit (full SKILL.md rewrite
+    for major overhauls only), delete, write_file, remove_file.
+
+    For create and edit, pass the full SKILL.md text in the content parameter
+    (YAML frontmatter + markdown body) — do not put it only in assistant text.
+
+    On delete, pass absorbed_into when merging this skill's content into another
+    skill, or absorbed_into="" when pruning with no forwarding target. The
+    umbrella skill named in absorbed_into must already exist — create or patch it
+    first, then delete.
+
+    Create when: complex task succeeded (5+ tool calls), errors were overcome,
+    a user-corrected approach worked, a non-trivial workflow was discovered, or
+    the user asks you to remember a procedure. Update when instructions are
+    stale or wrong, OS-specific failures, or steps/pitfalls were found during
+    use — patch immediately if a skill did not cover an issue you hit. After
+    difficult tasks, offer to save as a skill; skip simple one-offs. Confirm with
+    the user before creating or deleting.
+
+    Good skills include trigger conditions, numbered steps with exact commands,
+    a pitfalls section, and verification steps. Use skill_view() for format
+    examples. Builtin skills (source=builtin in skill.json) are protected —
+    skill_manage cannot patch, edit, delete, or add/remove files for them.
 
     Args:
         action (`str`):
             One of: create, patch, edit, delete, write_file, remove_file.
         name (`str`):
-            Skill directory name (lowercase, hyphens/underscores, max 64 chars). Must exist
-            for patch, edit, delete, write_file, and remove_file.
+            Skill name (lowercase, hyphens/underscores/dots, max 64 chars).
+            Must match an existing skill for patch, edit, delete, write_file,
+            and remove_file.
         content (`str`, optional):
-            Full SKILL.md text (YAML frontmatter + body). Required for create and edit.
+            Full SKILL.md content (YAML frontmatter + markdown body). Required
+            for create and edit. For edit, read the skill first with
+            skill_view() and provide the complete updated text.
         category (`str`, optional):
-            Optional single-segment label (e.g. devops, mlops), validated like Hermes.
-            Workspace storage remains flat: ``<workspace>/skills/<name>/`` (category is
-            metadata only, not a filesystem subdirectory).
+            Optional category/domain label (e.g. devops, mlops). Stored as
+            metadata in skill.json; directory layout stays flat at
+            skills/<name>/. Only used with create.
         file_path (`str`, optional):
-            Supporting file path under the skill. Required for write_file and remove_file
-            (must start with references/, templates/, scripts/, or assets/). For patch,
-            optional; defaults to SKILL.md when omitted.
+            Path to a supporting file within the skill directory. Required for
+            write_file and remove_file (must be under references/, templates/,
+            scripts/, or assets/). For patch, optional; defaults to SKILL.md
+            when omitted.
         file_content (`str`, optional):
-            File body for write_file.
+            Content for the file. Required for write_file.
         old_string (`str`, optional):
-            Text to find for patch (multi-strategy fuzzy match like Hermes); include enough
-            context to be unique unless replace_all is true.
+            Text to find in the file (required for patch). Must be unique unless
+            replace_all is true. Include enough surrounding context to ensure
+            uniqueness. Uses multi-strategy fuzzy matching.
         new_string (`str`, optional):
-            Replacement text for patch (may be empty to delete the matched span).
+            Replacement text (required for patch). Can be an empty string to
+            delete the matched text.
         replace_all (`bool`, defaults to `False`):
-            If true, patch replaces every occurrence of old_string instead of requiring a
-            unique match.
+            For patch: replace all occurrences instead of requiring a unique
+            match.
+        absorbed_into (`str`, optional):
+            For delete only — declares intent for consolidation vs pruning.
+            Pass the umbrella skill name when this skill's content was merged
+            into another (the target must already exist). Pass an empty string
+            when the skill is truly stale and being pruned with no forwarding
+            target. Omitting on delete is supported but intent will be unclear
+            to downstream consumers.
     """
     act = (action or "").strip().lower()
     err = _validate_skill_name((name or "").strip())
@@ -689,14 +1153,28 @@ async def skill_manage(
     ws = _workspace_dir()
 
     try:
+        content = _optional_skill_text(content)
+        category = _optional_skill_text(category)
+        file_path = _optional_skill_text(file_path)
+        patch_new_string = _normalize_patch_new_string(new_string)
+        delete_absorbed_into = _normalize_absorbed_into(absorbed_into)
+        old_string = _optional_skill_text(old_string)
+        # file_content: allow explicit empty string for empty files
+        write_file_content = (
+            str(file_content) if file_content is not None else None
+        )
+
         if act == "create":
-            if not content or not str(content).strip():
+            if not content:
                 return _json_tool_response(
                     {
                         "success": False,
                         "error": (
                             "content is required for create. "
-                            "Provide the full SKILL.md text (frontmatter + body)."
+                            "Pass the full SKILL.md text (YAML frontmatter + "
+                            "markdown body) in the tool call's content "
+                            "argument — do not leave it null or only describe "
+                            "it in assistant text."
                         ),
                     },
                 )
@@ -707,13 +1185,15 @@ async def skill_manage(
             return _json_tool_response(result)
 
         if act == "edit":
-            if not content or not str(content).strip():
+            if not content:
                 return _json_tool_response(
                     {
                         "success": False,
                         "error": (
                             "content is required for edit. "
-                            "Provide the full updated SKILL.md text."
+                            "Read the skill with skill_view() first, then "
+                            "pass the complete updated SKILL.md in the "
+                            "content argument."
                         ),
                     },
                 )
@@ -738,7 +1218,7 @@ async def skill_manage(
                         "error": "old_string is required for patch.",
                     },
                 )
-            if new_string is None:
+            if patch_new_string is None:
                 return _json_tool_response(
                     {
                         "success": False,
@@ -759,7 +1239,7 @@ async def skill_manage(
                 ws,
                 skill_key,
                 old_string,
-                new_string,
+                patch_new_string,
                 file_path,
                 replace_all,
             )
@@ -769,32 +1249,11 @@ async def skill_manage(
             return _json_tool_response(result)
 
         if act == "delete":
-            if _is_builtin_skill(ws, skill_key):
-                return _json_tool_response(
-                    {
-                        "success": False,
-                        "error": "Cannot delete builtin skills.",
-                    },
-                )
-            disable_workspace_skill(ws, skill_key)
-            ok = delete_workspace_skill(ws, skill_key)
-            if not ok:
-                return _json_tool_response(
-                    {
-                        "success": False,
-                        "error": (
-                            f"Could not delete '{skill_key}' "
-                            "(missing or still enabled)."
-                        ),
-                    },
-                )
+            result = _skill_manage_delete(ws, skill_key, delete_absorbed_into)
+            if not result.get("success"):
+                return _json_tool_response(result)
             _mark_mutation()
-            return _json_tool_response(
-                {
-                    "success": True,
-                    "message": f"Skill '{skill_key}' deleted.",
-                },
-            )
+            return _json_tool_response(result)
 
         if act == "write_file":
             if not file_path:
@@ -807,7 +1266,7 @@ async def skill_manage(
                         ),
                     },
                 )
-            if file_content is None:
+            if write_file_content is None:
                 return _json_tool_response(
                     {
                         "success": False,
@@ -825,7 +1284,7 @@ async def skill_manage(
                 ws,
                 skill_key,
                 file_path,
-                file_content,
+                write_file_content,
             )
             if not result.get("success"):
                 return _json_tool_response(result)

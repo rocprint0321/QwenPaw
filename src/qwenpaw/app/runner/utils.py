@@ -353,7 +353,7 @@ def agentscope_msg_to_message(
             else:
                 continue
 
-            if btype == "text":
+            if btype in ("text", "tool_guard_approval"):
                 if current_type != MessageType.MESSAGE:
                     if current_message:
                         results.append(current_message.completed())
