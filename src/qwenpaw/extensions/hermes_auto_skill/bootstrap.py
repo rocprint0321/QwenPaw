@@ -19,9 +19,7 @@ def patch_agent_class() -> None:
 
 def bootstrap() -> None:
     patch_agent_class()
-    from qwenpaw.extensions.hermes_auto_skill.stream_wrapper import (
-        patch_runner_stream_query,
-    )
+    from qwenpaw.extensions.hermes_auto_skill.stream_wrapper import patch_runner_stream_query
 
     patch_runner_stream_query()
 

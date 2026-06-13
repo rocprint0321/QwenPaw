@@ -14,6 +14,46 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+SKILL_EVOLUTION_SKIP_MARKERS = (
+    "skill evolution skipped",
+    "技能进化跳过",
+)
+
+
+def _message_has_tool_use(msg: Any) -> bool:
+    content = getattr(msg, "content", None)
+    if isinstance(content, list):
+        return any(
+            isinstance(block, dict) and block.get("type") == "tool_use"
+            for block in content
+        )
+    return False
+
+
+def _message_text_content(msg: Any) -> str:
+    if hasattr(msg, "get_text_content"):
+        return (msg.get_text_content() or "").strip().lower()
+    content = getattr(msg, "content", None)
+    if isinstance(content, str):
+        return content.strip().lower()
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict) and block.get("type") == "text":
+                parts.append(str(block.get("text", "")))
+        return " ".join(parts).strip().lower()
+    return ""
+
+
+def is_skill_evolution_skip_message(msg: Any) -> bool:
+    """True when the assistant replies with a skill-evolution skip phrase."""
+    text = _message_text_content(msg)
+    if not text:
+        return False
+    return any(marker in text for marker in SKILL_EVOLUTION_SKIP_MARKERS)
+
 
 @dataclass
 class SkillEvolutionPending:
@@ -66,40 +106,35 @@ async def _cleanup_skill_evolution_memory(
     session_id: str,
     mutated: bool,
 ) -> None:
-    """Drop evolution-turn messages when nothing was saved and no approval pending."""
-    from agentscope.agent._react_agent import _MemoryMark
-
-    memory = getattr(agent, "memory", None)
-    if memory is None:
-        return
-
-    try:
-        await memory.delete_by_mark(_MemoryMark.HINT)
-    except Exception:
-        logger.debug("skill evolution: delete_by_mark(HINT) failed", exc_info=True)
-
+    """Drop messages added during the evolution phase."""
     if mutated:
         return
     if await _has_pending_tool_approval(session_id):
         return
 
+    memory = getattr(agent, "memory", None)
+    if memory is None:
+        return
+
     ids_to_remove = [
         msg.id
         for msg, _ in memory.content
-        if msg.id not in pre_msg_ids
+        if msg is not None and msg.id not in pre_msg_ids
     ]
-    if ids_to_remove:
-        try:
-            removed = await memory.delete(ids_to_remove)
-            logger.debug(
-                "skill evolution: cleaned up %d ephemeral message(s)",
-                removed,
-            )
-        except Exception:
-            logger.warning(
-                "skill evolution: memory cleanup failed",
-                exc_info=True,
-            )
+    if not ids_to_remove:
+        return
+
+    try:
+        removed = await memory.delete(ids_to_remove)
+        logger.debug(
+            "skill evolution: cleaned up %d ephemeral message(s)",
+            removed,
+        )
+    except Exception:
+        logger.warning(
+            "skill evolution: memory cleanup failed",
+            exc_info=True,
+        )
 
 
 async def _has_pending_tool_approval(session_id: str) -> bool:
@@ -140,46 +175,52 @@ async def stash_skill_evolution_turn(
     user_id: str,
 ) -> None:
     """Record main-agent context for evolution after ``response.completed``."""
-    running = agent_config.running
-    if not getattr(running, "skill_auto_evolution_enabled", False):
-        return
-
-    ok, skip_reason = await should_run_skill_evolution(
-        agent,
-        session_id=session_id,
-    )
-    if not ok:
-        logger.debug("skip skill_auto_evolution: %s", skip_reason)
-        return
-
-    hist = await agent.memory.get_memory()
-    min_tool_calls = max(
-        0,
-        int(getattr(running, "skill_auto_evolution_min_tool_calls", 0)),
-    )
-    if min_tool_calls > 0:
-        tool_call_count = _count_tool_calls(hist)
-        if tool_call_count < min_tool_calls:
-            logger.debug(
-                "skip skill_auto_evolution: tool calls %s < %s",
-                tool_call_count,
-                min_tool_calls,
-            )
+    try:
+        running = agent_config.running
+        if not getattr(running, "skill_auto_evolution_enabled", False):
             return
 
-    runner._hermes_skill_evolution_pending = SkillEvolutionPending(
-        agent=agent,
-        agent_config=agent_config,
-        session_id=session_id,
-        user_id=user_id,
-        agent_id=getattr(runner, "agent_id", "default"),
-        manager=getattr(runner, "_manager", None),
-        reload_after_mutation=getattr(
-            running,
-            "skill_auto_evolution_reload",
-            True,
-        ),
-    )
+        ok, skip_reason = await should_run_skill_evolution(
+            agent,
+            session_id=session_id,
+        )
+        if not ok:
+            logger.debug("skip skill_auto_evolution: %s", skip_reason)
+            return
+
+        hist = await agent.memory.get_memory()
+        min_tool_calls = max(
+            0,
+            int(getattr(running, "skill_auto_evolution_min_tool_calls", 0)),
+        )
+        if min_tool_calls > 0:
+            tool_call_count = _count_tool_calls(hist)
+            if tool_call_count < min_tool_calls:
+                logger.debug(
+                    "skip skill_auto_evolution: tool calls %s < %s",
+                    tool_call_count,
+                    min_tool_calls,
+                )
+                return
+
+        runner._hermes_skill_evolution_pending = SkillEvolutionPending(
+            agent=agent,
+            agent_config=agent_config,
+            session_id=session_id,
+            user_id=user_id,
+            agent_id=getattr(runner, "agent_id", "default"),
+            manager=getattr(runner, "_manager", None),
+            reload_after_mutation=getattr(
+                running,
+                "skill_auto_evolution_reload",
+                True,
+            ),
+        )
+    except Exception:
+        logger.warning(
+            "skill evolution: stash failed",
+            exc_info=True,
+        )
 
 
 def clear_skill_evolution_pending(runner: Any) -> None:
@@ -197,7 +238,7 @@ async def iter_skill_evolution_messages(
 ) -> AsyncIterator[tuple["Msg", bool]]:
     """Stream gate + evolution ReAct on the main agent memory (tool-guard on)."""
     from agentscope.agent._react_agent import _MemoryMark
-    from agentscope.message import Msg, TextBlock
+    from agentscope.message import Msg
     from agentscope.pipeline import stream_printing_messages
 
     from qwenpaw.config.context import (
@@ -206,8 +247,7 @@ async def iter_skill_evolution_messages(
     )
     from qwenpaw.constant import WORKING_DIR
     from qwenpaw.extensions.hermes_auto_skill.prompt_extra import (
-        SKILL_EVOLUTION_GATE_USER,
-        skill_evolution_status_text,
+        skill_evolution_gate_assistant_text,
     )
     from qwenpaw.extensions.hermes_auto_skill.skill_tools import (
         skill_workspace_mutation_occurred,
@@ -244,23 +284,16 @@ async def iter_skill_evolution_messages(
     prev_iters = agent.max_iters
     agent.max_iters = int(getattr(running, "skill_auto_evolution_max_iters", 8))
     mutated = False
+    skipped = False
+    evolved = False
+    pending_messages: list[tuple["Msg", bool]] = []
     pre_msg_ids = _snapshot_message_ids(agent)
 
     try:
-        status_text = skill_evolution_status_text(agent_config)
-        status_msg = Msg(
-            name=getattr(agent, "name", "assistant"),
-            role="assistant",
-            content=[TextBlock(type="text", text=status_text)],
-            metadata={"skill_evolution": True},
-        )
-        await agent.print(status_msg)
-        yield status_msg, False
-
         gate_msg = Msg(
-            name="user",
-            role="user",
-            content=SKILL_EVOLUTION_GATE_USER,
+            name=agent.name,
+            role="assistant",
+            content=skill_evolution_gate_assistant_text(agent_config),
         )
         await agent.memory.add(
             gate_msg, 
@@ -271,7 +304,24 @@ async def iter_skill_evolution_messages(
             agents=[agent],
             coroutine_task=agent.reply(None),
         ):
-            yield msg, last
+            if evolved:
+                yield msg, last
+                continue
+
+            pending_messages.append((msg, last))
+            if _message_has_tool_use(msg):
+                evolved = True
+                for buffered_msg, buffered_last in pending_messages:
+                    yield buffered_msg, buffered_last
+                pending_messages.clear()
+
+        if not evolved:
+            skipped = True
+    except Exception:
+        logger.warning(
+            "skill evolution: react phase failed",
+            exc_info=True,
+        )
     finally:
         if prev_headless is None:
             req_ctx.pop("_headless_tool_guard", None)
@@ -286,12 +336,13 @@ async def iter_skill_evolution_messages(
         mutated = skill_workspace_mutation_occurred.get()
         skill_workspace_mutation_occurred.reset(token)
 
-        await _cleanup_skill_evolution_memory(
-            agent,
-            pre_msg_ids,
-            session_id=pending.session_id,
-            mutated=mutated,
-        )
+        if skipped or not mutated:
+            await _cleanup_skill_evolution_memory(
+                agent,
+                pre_msg_ids,
+                session_id=pending.session_id,
+                mutated=mutated,
+            )
 
     try:
         if hasattr(runner, "session") and runner.session is not None:

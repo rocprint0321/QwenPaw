@@ -11,7 +11,7 @@ from agentscope.tool import Toolkit
 
 from qwenpaw.agents.react_agent import QwenPawAgent
 
-# from qwenpaw.extensions.hermes_auto_skill.prompt_extra import SKILLS_GUIDANCE
+# from qwenpaw.extensions.hermes_auto_skill.prompt_extra import SKILLS_GUIDANCE_ZH
 from qwenpaw.extensions.hermes_auto_skill.skill_tools import (
     SKILL_MANAGE_JSON_SCHEMA,
     SKILLS_LIST_JSON_SCHEMA,
@@ -81,7 +81,7 @@ class HermesSkillQwenPawAgent(QwenPawAgent):
     #         core = super()._build_sys_prompt()
     #     finally:
     #         self._env_context = saved_ctx
-    #     core = core + "\n\n" + SKILLS_GUIDANCE
+    #     core = core + "\n\n" + SKILLS_GUIDANCE_ZH
     #     if saved_ctx is not None:
     #         core = core + "\n\n" + saved_ctx
     #     return core

@@ -38,7 +38,6 @@ from ...extensions.hermes_auto_skill.runner_hook import (
     stash_skill_evolution_turn,
 )
 from ...agents.react_agent import QwenPawAgent
-from ...agents.tool_guard_mixin import TOOL_GUARD_APPROVAL_STREAM_CONVERTERS
 from ...exceptions import convert_model_exception
 from ...agents.utils.file_handling import (
     read_text_file_with_encoding_fallback,
@@ -84,7 +83,6 @@ class AgentRunner(Runner):
         task_tracker: Any | None = None,
     ) -> None:
         super().__init__()
-        self.out_type_converters = TOOL_GUARD_APPROVAL_STREAM_CONVERTERS
         self.framework_type = "agentscope"
         self.agent_id = agent_id  # Store agent_id for config loading
         self.workspace_dir = (

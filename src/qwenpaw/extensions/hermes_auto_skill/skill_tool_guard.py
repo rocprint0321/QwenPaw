@@ -13,7 +13,7 @@ from qwenpaw.security.tool_guard.models import (
     ToolGuardResult,
 )
 
-_HIGH_RISK_ACTIONS = frozenset({"create", "delete"})
+_HIGH_RISK_ACTIONS = frozenset({"create", "edit", "patch", "delete", "write_file", "remove_file"})
 
 
 def is_skill_manage_high_risk_action(tool_input: dict[str, Any]) -> bool:
