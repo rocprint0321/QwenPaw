@@ -2,9 +2,10 @@
 """Workspace and skill-pool APIs."""
 
 from __future__ import annotations
-
 import asyncio
 import copy
+import fnmatch
+import io
 import json
 import logging
 import shutil
@@ -12,12 +13,13 @@ import tempfile
 import threading
 import time
 import uuid
+import zipfile
 from enum import Enum
 from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, File, HTTPException, Request, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from agentscope_runtime.engine.schemas.exception import (
     AppBaseException,
@@ -1452,3 +1454,124 @@ async def delete_skill_config_endpoint(
     if not updated:
         raise HTTPException(status_code=404, detail="Skill not found")
     return {"cleared": True}
+
+
+# Patterns to exclude when packaging skills.
+_SKILL_EXCLUDE_DIRS = {"__pycache__", "node_modules"}
+_SKILL_EXCLUDE_GLOBS = {"*.pyc"}
+_SKILL_EXCLUDE_FILES = {".DS_Store"}
+_SKILL_ROOT_EXCLUDE_DIRS = {"evals"}
+
+
+def _skill_should_exclude(rel_path: Path) -> bool:
+    """Check if a path should be excluded from skill packaging."""
+    parts = rel_path.parts
+    if any(part in _SKILL_EXCLUDE_DIRS for part in parts):
+        return True
+    if len(parts) > 1 and parts[1] in _SKILL_ROOT_EXCLUDE_DIRS:
+        return True
+    name = rel_path.name
+    if name in _SKILL_EXCLUDE_FILES:
+        return True
+    return any(fnmatch.fnmatch(name, pat) for pat in _SKILL_EXCLUDE_GLOBS)
+
+
+def _package_skill_to_bytes(skill_path: Path) -> bytes:
+    """Package a skill folder into a zip bytes."""
+    skill_path = Path(skill_path).resolve()
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as zipf:
+        for file_path in skill_path.rglob('*'):
+            if not file_path.is_file():
+                continue
+            arcname = file_path.relative_to(skill_path.parent)
+            if _skill_should_exclude(arcname):
+                continue
+            zipf.write(file_path, arcname)
+
+    buffer.seek(0)
+    return buffer.getvalue()
+
+
+@router.get(
+    "/{skill_name}/download",
+    summary="Download workspace skill as .skill file",
+    responses={200: {"content": {"application/zip": {}}}},
+)
+async def download_workspace_skill(
+    request: Request,
+    skill_name: str,
+) -> StreamingResponse:
+    """Download a workspace skill as a .skill (zip) file."""
+    workspace_dir = await _request_workspace_dir(request)
+    skill_dir = get_workspace_skills_dir(workspace_dir) / skill_name
+    skill_md = skill_dir / "SKILL.md"
+
+    if not skill_md.exists():
+        raise HTTPException(status_code=404, detail="Skill not found")
+
+    zip_bytes = _package_skill_to_bytes(skill_dir)
+
+    return StreamingResponse(
+        io.BytesIO(zip_bytes),
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f"attachment; filename={skill_name}.zip",
+            "Content-Length": str(len(zip_bytes)),
+        },
+    )
+
+
+@router.get(
+    "/pool/{skill_name}/download",
+    summary="Download pool skill as .skill file",
+    responses={200: {"content": {"application/zip": {}}}},
+)
+async def download_pool_skill(skill_name: str) -> StreamingResponse:
+    """Download a pool skill as a .skill (zip) file."""
+    pool_dir = get_skill_pool_dir()
+    skill_dir = pool_dir / skill_name
+    skill_md = skill_dir / "SKILL.md"
+
+    if not skill_md.exists():
+        raise HTTPException(status_code=404, detail="Pool skill not found")
+
+    zip_bytes = _package_skill_to_bytes(skill_dir)
+
+    return StreamingResponse(
+        io.BytesIO(zip_bytes),
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f"attachment; filename={skill_name}.zip",
+            "Content-Length": str(len(zip_bytes)),
+        },
+    )
+
+
+@router.get(
+    "/builtin/{skill_name}/download",
+    summary="Download builtin skill as .skill file",
+    responses={200: {"content": {"application/zip": {}}}},
+)
+async def download_builtin_skill(skill_name: str) -> StreamingResponse:
+    """Download a builtin skill as a .skill (zip) file."""
+    from ...agents.skills_manager import get_builtin_skills_dir
+
+    builtin_dir = get_builtin_skills_dir()
+    skill_dir = builtin_dir / skill_name
+    skill_md = skill_dir / "SKILL.md"
+
+    if not skill_md.exists():
+        raise HTTPException(status_code=404, detail="Builtin skill not found")
+
+    zip_bytes = _package_skill_to_bytes(skill_dir)
+
+    return StreamingResponse(
+        io.BytesIO(zip_bytes),
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f"attachment; filename={skill_name}.zip",
+            "Content-Length": str(len(zip_bytes)),
+        },
+    )
